@@ -87,8 +87,10 @@ local layout = require("core/layout")
 ---@field private _dirty? boolean Root render-dirty flag
 local Element = class.create("Element")
 
-class.property(Element, "x", 1) -- horizontal position, parent-local, 1-based
-class.property(Element, "y", 1) -- vertical position, parent-local, 1-based
+-- Geometry is measured in whole terminal cells: numbers (also the results of
+-- dynamic values) are rounded, anything else is rejected. See class.property.
+class.property(Element, "x", 1, { geometry = "position" }) -- horizontal position, parent-local, 1-based
+class.property(Element, "y", 1, { geometry = "position" }) -- vertical position, parent-local, 1-based
 --- Stacking order among siblings; higher z renders on top
 class.property(Element, "z", 0, {
     onChange = function(self)
@@ -96,12 +98,12 @@ class.property(Element, "z", 0, {
         if p then p._sortDirty = true end
     end,
 })
-class.property(Element, "width", 1) -- number, basalt.auto/fill/percent or dynamic
-class.property(Element, "height", 1) -- number, basalt.auto/fill/percent or dynamic
-class.property(Element, "minWidth", false) -- layout constraint, false = none
-class.property(Element, "maxWidth", false) -- layout constraint, false = none
-class.property(Element, "minHeight", false) -- layout constraint, false = none
-class.property(Element, "maxHeight", false) -- layout constraint, false = none
+class.property(Element, "width", 1, { geometry = "size" }) -- number, basalt.auto/fill/percent or dynamic
+class.property(Element, "height", 1, { geometry = "size" }) -- number, basalt.auto/fill/percent or dynamic
+class.property(Element, "minWidth", false, { geometry = "limit" }) -- layout constraint, false = none
+class.property(Element, "maxWidth", false, { geometry = "limit" }) -- layout constraint, false = none
+class.property(Element, "minHeight", false, { geometry = "limit" }) -- layout constraint, false = none
+class.property(Element, "maxHeight", false, { geometry = "limit" }) -- layout constraint, false = none
 class.property(Element, "position", "flow") -- "flow" or "absolute" (flex layouts)
 class.property(Element, "alignSelf", false) -- per-child cross-axis override
 class.property(Element, "shrink", false) -- may shrink below its desired size
@@ -388,15 +390,63 @@ function Element:setStatePriority(stateName, priority)
     return self
 end
 
---- Applies properties and onX callback entries from a table.
+local function editDistance(a, b)
+    local previous = {}
+    for j = 0, #b do previous[j] = j end
+    for i = 1, #a do
+        local current = { [0] = i }
+        for j = 1, #b do
+            local cost = a:byte(i) == b:byte(j) and 0 or 1
+            current[j] = math.min(previous[j] + 1, current[j - 1] + 1,
+                previous[j - 1] + cost)
+        end
+        previous = current
+    end
+    return previous[#b]
+end
+
+--- Builds the error for a props-table key that is neither a property nor an
+--- onX registrar, suggesting the closest existing name.
+local function unknownProperty(self, key)
+    local message = "Basalt: " .. tostring(self) .. " has no property '"
+        .. tostring(key) .. "'"
+    if type(key) ~= "string" then return message end
+
+    local wanted = key:lower()
+    local best, bestDistance = nil, math.max(2, math.floor(#key / 3)) + 1
+    local function consider(name)
+        local d = editDistance(wanted, name:lower())
+        if d < bestDistance then best, bestDistance = name, d end
+    end
+    local c = rawget(self, "_class")
+    while c do
+        for name in pairs(rawget(c, "__props")) do consider(name) end
+        for name, value in pairs(c) do
+            if type(value) == "function" and type(name) == "string"
+                and name:find("^on%u") then
+                consider(name)
+            end
+        end
+        c = rawget(c, "__parent")
+    end
+    if best then message = message .. " (did you mean '" .. best .. "'?)" end
+    return message
+end
+
+--- Applies properties and onX callback entries from a table. A key that is
+--- neither raises an error, so a misspelled property cannot pass unnoticed.
 ---@param props table<string, any> Property/callback map
 ---@return self
 function Element:apply(props)
+    local known = rawget(self, "_class").__props
     for k, v in pairs(props) do
-        if type(v) == "function" and k:find("^on%u") and self[k] then
+        if known[k] then
+            self[k] = v
+        elseif type(v) == "function" and type(k) == "string"
+            and k:find("^on%u") and self[k] then
             self[k](self, v)
         else
-            self[k] = v
+            error(unknownProperty(self, k), 2)
         end
     end
     return self
@@ -531,7 +581,7 @@ function Element:unbind(propName, keepCurrent)
     bindings[propName] = nil
 
     if keepCurrent == false then
-        rawget(self, "_p")[propName] = nil
+        self[propName] = nil
         self:markDirty()
     else
         self[propName] = current

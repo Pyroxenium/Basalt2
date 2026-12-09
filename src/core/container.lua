@@ -307,6 +307,43 @@ local function intersectsViewport(child, scrollX, scrollY, width, height)
         and x + w - 1 > scrollX and y + h - 1 > scrollY
 end
 
+--- Measures the content bounds and collects the children inside the viewport
+--- in one scan. A layout pass needs both, and resolving every child's
+--- geometry once instead of twice is most of what such a pass costs.
+---@param self Container Container to scan
+---@param scrollX number Horizontal scroll offset
+---@param scrollY number Vertical scroll offset
+---@return number contentWidth
+---@return number contentHeight
+---@return Element[] visible Sorted children intersecting the viewport
+local function scanChildren(self, scrollX, scrollY)
+    local right, bottom = scrollX + self.width, scrollY + self.height
+    local children = self:_sorted()
+    local visible, count = {}, 0
+    local contentWidth, contentHeight = 0, 0
+    for i = 1, #children do
+        local child = children[i]
+        if child.visible then
+            local box = rawget(child, "_layoutBox")
+            local x, y, w, h
+            if box then
+                x, y, w, h = box.x, box.y, box.width, box.height
+            else
+                x, y, w, h = child.x, child.y, child.width, child.height
+            end
+            local lastX, lastY = x + w - 1, y + h - 1
+            if lastX > contentWidth then contentWidth = lastX end
+            if lastY > contentHeight then contentHeight = lastY end
+            if w > 0 and h > 0 and x <= right and y <= bottom
+                and lastX > scrollX and lastY > scrollY then
+                count = count + 1
+                visible[count] = child
+            end
+        end
+    end
+    return contentWidth, contentHeight, visible
+end
+
 --- Sorted children intersecting the current viewport. The cache is shared by
 --- rendering and hit-testing and is invalidated by layout, z or scroll changes.
 ---@return Element[] children
@@ -337,11 +374,9 @@ function Container:render(buf)
         for i = 1, #children do
             local c = children[i]
             state.clearWatcher(c)
-            local z = c:raw("z")
-            if state.is(z) or type(z) == "function" then
-                -- Re-sort after dynamic z values have been resolved.
-                self._sortDirty = true
-            end
+            -- Dynamic values with a change hook (visible, z, ...) take effect
+            -- here, before the children are sorted and laid out.
+            if rawget(c, "_tracked") then class.settle(c) end
         end
         self:fire("layout", self.width, self.height)
         if self.layoutChildren then
@@ -349,9 +384,19 @@ function Container:render(buf)
         else
             layout.resolveFreeChildren(self)
         end
-        scroll.update(self)
+        local scanX, scanY = self:getScroll()
+        local contentWidth, contentHeight, visible = scanChildren(self, scanX, scanY)
+        scroll.update(self, contentWidth, contentHeight)
         rawset(self, "_layoutDirty", false)
-        rawset(self, "_viewportDirty", true)
+        local newX, newY = self:getScroll()
+        if newX == scanX and newY == scanY and not self._sortDirty then
+            rawset(self, "_visibleChildren", visible)
+            rawset(self, "_viewportDirty", false)
+        else
+            -- The scroll offset was clamped or the z order changed while
+            -- scanning: the list no longer matches, build it again.
+            rawset(self, "_viewportDirty", true)
+        end
     end
     local scrollX, scrollY = self:getScroll()
     local ch = self:_visibleSorted()

@@ -49,6 +49,11 @@ local helpers = {
 function reactive.compile(str, element)
     local expr = str:sub(2, -2)
 
+    -- Elements found by name, so the tree is not searched on every
+    -- evaluation. An entry is only used while it still carries that name
+    -- inside the same tree.
+    local named = setmetatable({}, { __mode = "v" })
+
     ---@type ReactiveEnvironment
     local env = setmetatable({}, {
         __index = function(_, key)
@@ -57,8 +62,11 @@ function reactive.compile(str, element)
             local h = helpers[key]
             if h ~= nil then return h end
             local root = element:getRoot()
-            if root.find then return root:find(key) end
-            return nil
+            local hit = named[key]
+            if hit and hit.name == key and hit:getRoot() == root then return hit end
+            hit = root.find and root:find(key) or nil
+            named[key] = hit
+            return hit
         end,
     })
 

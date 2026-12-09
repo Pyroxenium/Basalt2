@@ -5,12 +5,14 @@ local require = ...
 local class = require("core/class")
 local Container = require("core/container")
 local Render = require("core/render")
+local palette = require("core/palette")
 local state = require("core/state")
 
 --- BaseFrame is the root of a UI tree, bound to a terminal-like object.
 ---@class BaseFrame : Container
 ---@field new fun(props?: table): BaseFrame Creates a BaseFrame instance
----@field public background number Background color (false = transparent)
+---@field public background number|false Background color; false draws
+--- no background at all
 ---@field private term table Terminal or monitor redirect
 ---@field private _render Render Render buffer
 ---@field private _focused Element|nil Element that currently owns keyboard focus
@@ -21,13 +23,26 @@ local state = require("core/state")
 ---@field private _p table Properties table (width, height)
 local BaseFrame = class.create("BaseFrame", Container)
 
---- Background color (false = transparent)
+--- Background color. `setBackground(false)` draws no background: those
+--- cells keep the background colour the terminal had when Basalt started.
 class.property(BaseFrame, "background", colors.black)
 
 --- Initializes a new BaseFrame instance.
 function BaseFrame:setup()
     Container.setup(self)
     rawset(self, "_keysDown", {})
+end
+
+--- Draws the root; a false background fills it with cells without background.
+---@param buf Render Render buffer
+function BaseFrame:render(buf)
+    if self.background == false then
+        local row = string.rep(" ", self.width)
+        for y = 1, self.height do
+            buf:write(1, y, row, nil, palette.transparentByte)
+        end
+    end
+    Container.render(self, buf)
 end
 
 --- Returns whether a keyboard key is currently held down.
@@ -61,6 +76,7 @@ function BaseFrame:draw()
     for _ = 1, 2 do
         rawset(self, "_dirty", false)
         state.clearWatcher(self)
+        class.settle(self)
         self:render(self._render)
         if not rawget(self, "_dirty") then break end
     end
@@ -202,7 +218,7 @@ function BaseFrame:cleanup()
     if r then r.mapper:restore() end
     local t = rawget(self, "term")
     if t then
-        t.setBackgroundColor(colors.black)
+        if self.background ~= false then t.setBackgroundColor(colors.black) end
         t.setTextColor(colors.white)
         t.clear()
         t.setCursorPos(1, 1)

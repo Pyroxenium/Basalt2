@@ -36,6 +36,9 @@ local NATIVE_HEX = {
     0x7F664C, 0x57A64E, 0xCC4C4C, 0x111111,
 }
 
+local TRANSPARENT_INDEX = 255
+local MAX_INDEX = TRANSPARENT_INDEX - 1
+
 ---@type table<integer, PaletteRGB>
 local reg = {}       -- registry index -> {r, g, b} (floats 0-1)
 local regCount = 16  -- next free registry index
@@ -58,7 +61,12 @@ for i = 0, 15 do
     dedupe[NATIVE_HEX[i]] = 2 ^ i
 end
 
+reg[TRANSPARENT_INDEX] = { hexToRGB(NATIVE_HEX[15]) }
+
 palette.charOf = charOf
+
+--- Registry byte for cells without a background.
+palette.transparentByte = char(TRANSPARENT_INDEX)
 
 --- Resolves a registry byte/index or public color handle to RGB floats.
 ---@param value string|number Registry byte, registry index, or colors.* handle
@@ -135,9 +143,9 @@ function palette.rgb(r, g, b)
     local known = dedupe[key]
     if known then return known end
 
-    if regCount > 255 then
+    if regCount > MAX_INDEX then
         local best, bestDistance = 0, math.huge
-        for index = 0, 255 do
+        for index = 0, MAX_INDEX do
             local rgb = reg[index]
             local distance = (rr - rgb[1]) ^ 2 + (gg - rgb[2]) ^ 2 + (bb - rgb[3]) ^ 2
             if distance < bestDistance then best, bestDistance = index, distance end

@@ -67,15 +67,20 @@ function scroll.setup(self)
 end
 
 --- Recomputes content bounds and visible scrollbar state after layout.
+--- The content size is measured here unless the caller already knows it.
 ---@param self Container Scrollable container
-function scroll.update(self)
-    local children = self:getChildren()
-    local contentWidth, contentHeight = 0, 0
-    for i = 1, #children do
-        local child = children[i]
-        if child.visible then
-            contentWidth = math.max(contentWidth, child.x + child.width - 1)
-            contentHeight = math.max(contentHeight, child.y + child.height - 1)
+---@param contentWidth? number Content width, if already measured
+---@param contentHeight? number Content height, if already measured
+function scroll.update(self, contentWidth, contentHeight)
+    if not contentWidth or not contentHeight then
+        local children = self:getChildren()
+        contentWidth, contentHeight = 0, 0
+        for i = 1, #children do
+            local child = children[i]
+            if child.visible then
+                contentWidth = math.max(contentWidth, child.x + child.width - 1)
+                contentHeight = math.max(contentHeight, child.y + child.height - 1)
+            end
         end
     end
     rawset(self, "_contentWidth", contentWidth)

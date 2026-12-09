@@ -6,9 +6,14 @@
 -- implicitly while their function runs.
 
 local state = {}
-local unpack = table.unpack or unpack
 ---@type Element?
 local currentWatcher = nil
+
+--- Hook called with every dependent element of a state that was touched.
+--- An in-place change keeps the table identity, so core/class uses this to
+--- learn that an unchanged-looking value changed after all.
+---@type fun(watcher: Element)?
+state.onTouch = nil
 
 ---@alias StateListener<T> fun(value: T, oldValue: T?)
 ---@alias StateUnsubscribe fun()
@@ -53,6 +58,12 @@ function state.clearWatcher(watcher)
     end
 end
 
+local function finishWatch(previous, ok, ...)
+    currentWatcher = previous
+    if not ok then error((...), 0) end
+    return ...
+end
+
 --- Runs fn while signal reads register watcher as a dependency.
 ---@param watcher? Element Watcher collecting dependencies
 ---@param fn fun(...: any): ...any Function to execute
@@ -61,10 +72,74 @@ end
 function state.withWatcher(watcher, fn, ...)
     local previous = currentWatcher
     currentWatcher = watcher or previous
-    local result = table.pack(pcall(fn, ...))
+    return finishWatch(previous, pcall(fn, ...))
+end
+
+--- Names an element property for error messages, e.g. `Label "title".x`.
+---@param el Element Owning element
+---@param propName string Property name
+---@return string description
+function state.describe(el, propName)
+    local props = rawget(el, "_p")
+    local name = props and rawget(props, "name")
+    if type(name) == "string" and name ~= "" then
+        return ("%s %q.%s"):format(tostring(el), name, propName)
+    end
+    return tostring(el) .. "." .. propName
+end
+
+-- Dynamic property values may read other dynamic values. The nesting depth
+-- is counted, and past TRAIL_START every (element, property) pair on the way
+-- is remembered: meeting a pair twice means the value depends on itself.
+-- Shallow nesting, the common case, only pays for the counter.
+local TRAIL_START = 8
+local depth = 0
+local trailElements, trailProps = {}, {}
+
+local function cycleMessage(el, propName, first)
+    local subject = state.describe(el, propName)
+    if first == depth then
+        return "Basalt: " .. subject .. " depends on itself: its dynamic value"
+            .. " reads a property that is derived from " .. propName .. " again"
+    end
+    local chain = {}
+    for level = first, depth do
+        chain[#chain + 1] = state.describe(trailElements[level], trailProps[level])
+    end
+    chain[#chain + 1] = subject
+    return "Basalt: " .. subject .. " depends on itself ("
+        .. table.concat(chain, " -> ") .. ")"
+end
+
+local function finishResolve(previous, ok, ...)
     currentWatcher = previous
-    if not result[1] then error(result[2], 0) end
-    return unpack(result, 2, result.n)
+    if depth > TRAIL_START then trailElements[depth] = nil end
+    depth = depth - 1
+    if not ok then error((...), 0) end
+    return ...
+end
+
+--- Evaluates the dynamic value of an element property. The element becomes
+--- the watcher, and a value that depends on itself raises a clear error.
+---@param el Element Owning element
+---@param propName string Property being resolved
+---@param fn fun(a: any, b: any): any Function producing the value
+---@param a any First argument for fn
+---@param b? any Second argument for fn
+---@return any value
+function state.resolve(el, propName, fn, a, b)
+    if depth >= TRAIL_START then
+        for level = TRAIL_START + 1, depth do
+            if trailElements[level] == el and trailProps[level] == propName then
+                error(cycleMessage(el, propName, level), 0)
+            end
+        end
+        trailElements[depth + 1], trailProps[depth + 1] = el, propName
+    end
+    depth = depth + 1
+    local previous = currentWatcher
+    currentWatcher = el
+    return finishResolve(previous, pcall(fn, a, b))
 end
 
 --- Tests whether a value is a State or Computed value.
@@ -136,7 +211,9 @@ end
 --- Notifies dependents after mutating a table value in place.
 ---@return self
 function Signal:touch()
+    local onTouch = state.onTouch
     for watcher in pairs(self._watchers) do
+        if onTouch then onTouch(watcher) end
         if watcher.markLayoutDirty then
             watcher:markLayoutDirty()
         else

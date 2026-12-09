@@ -9,9 +9,12 @@
 local require = ...
 local palette = require("core/palette")
 
-local rep, sub = string.rep, string.sub
+local rep, sub, find = string.rep, string.sub, string.find
 local floor = math.floor
 local charOf = palette.charOf
+
+local TRANSPARENT = palette.transparentByte
+local TRANSPARENT_INDEX = TRANSPARENT:byte()
 
 ---@alias RenderLineBuffer string[]
 ---@alias RenderMosaic [string, string, string]
@@ -29,6 +32,7 @@ for mask = 0, 31 do mosaicChars[mask] = string.char(128 + mask) end
 ---@field setCursorPos fun(x: number, y: number)
 ---@field setCursorBlink fun(blink: boolean)
 ---@field setTextColor fun(color: number)
+---@field write fun(text: string)
 ---@field blit fun(text: string, foreground: string, background: string)
 
 --- Render buffer for Basalt.
@@ -479,7 +483,44 @@ end
 ---@param used PaletteUsedColors Destination set of registry indices
 local function scanLine(line, used)
     for i = 1, #line do
-        used[line:byte(i)] = true
+        local index = line:byte(i)
+        if index ~= TRANSPARENT_INDEX then used[index] = true end
+    end
+end
+
+--- Writes a line with cells without background: those via write(), the rest via blit().
+---@param t RenderTerminal Terminal receiving the line
+---@param y integer Line number
+---@param text string Text plane of the line
+---@param fg string Foreground registry-byte plane of the line
+---@param bg string Background registry-byte plane of the line
+---@param map PaletteTranslationMap Registry byte to blit character
+local function blitMixedLine(t, y, text, fg, bg, map)
+    local width = #text
+    t.setCursorPos(1, y)
+    local i = 1
+    while i <= width do
+        local transparent = sub(bg, i, i) == TRANSPARENT
+        local j = i + 1
+        while j <= width and (sub(bg, j, j) == TRANSPARENT) == transparent do
+            j = j + 1
+        end
+        if transparent then
+            local k = i
+            while k < j do
+                local color = sub(fg, k, k)
+                local m = k + 1
+                while m < j and sub(fg, m, m) == color do m = m + 1 end
+                t.setTextColor(2 ^ tonumber(map[color], 16))
+                t.write(sub(text, k, m - 1))
+                k = m
+            end
+        else
+            t.blit(sub(text, i, j - 1),
+                (sub(fg, i, j - 1):gsub(".", map)),
+                (sub(bg, i, j - 1):gsub(".", map)))
+        end
+        i = j
     end
 end
 
@@ -505,8 +546,12 @@ function Render:flush()
     for y = 1, self.height do
         local tx, f, b = self.text[y], self.fg[y], self.bg[y]
         if force or tx ~= prevT[y] or f ~= prevF[y] or b ~= prevB[y] then
-            t.setCursorPos(1, y)
-            t.blit(tx, (f:gsub(".", map)), (b:gsub(".", map)))
+            if find(b, TRANSPARENT, 1, true) then
+                blitMixedLine(t, y, tx, f, b, map)
+            else
+                t.setCursorPos(1, y)
+                t.blit(tx, (f:gsub(".", map)), (b:gsub(".", map)))
+            end
             prevT[y], prevF[y], prevB[y] = tx, f, b
         end
     end

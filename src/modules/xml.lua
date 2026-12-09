@@ -118,7 +118,7 @@ local function build(parent, nodes, scope)
                 end
                 el[k](el, fn)
             else
-                el[k] = convert(v)
+                el:apply({ [k] = convert(v) })
             end
         end
 
