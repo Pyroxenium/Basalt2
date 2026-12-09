@@ -953,12 +953,22 @@ local require = ...
 local class = require("core/class")
 local Container = require("core/container")
 local Render = require("core/render")
+local palette = require("core/palette")
 local state = require("core/state")
 local BaseFrame = class.create("BaseFrame", Container)
 class.property(BaseFrame, "background", colors.black)
 function BaseFrame:setup()
     Container.setup(self)
     rawset(self, "_keysDown", {})
+end
+function BaseFrame:render(buf)
+    if self.background == false then
+        local row = string.rep(" ", self.width)
+        for y = 1, self.height do
+            buf:write(1, y, row, nil, palette.transparentByte)
+        end
+    end
+    Container.render(self, buf)
 end
 function BaseFrame:isKeyDown(keyCode)
     return rawget(self, "_keysDown")[keyCode] == true
@@ -977,6 +987,7 @@ function BaseFrame:draw()
     for _ = 1, 2 do
         rawset(self, "_dirty", false)
         state.clearWatcher(self)
+        class.settle(self)
         self:render(self._render)
         if not rawget(self, "_dirty") then break end
     end
@@ -1084,7 +1095,7 @@ function BaseFrame:cleanup()
     if r then r.mapper:restore() end
     local t = rawget(self, "term")
     if t then
-        t.setBackgroundColor(colors.black)
+        if self.background ~= false then t.setBackgroundColor(colors.black) end
         t.setTextColor(colors.white)
         t.clear()
         t.setCursorPos(1, 1)
@@ -1101,20 +1112,151 @@ local state = require("core/state")
 local layout = require("core/layout")
 local class = {}
 local unpack = table.unpack or unpack
+local floor = math.floor
 local function syncMirroredState(t, prop, value)
     if prop.state and t.setState then
         local active = prop.stateWhen and prop.stateWhen(value, t) or not not value
         t:setState(prop.state, active)
     end
 end
-local function resolveSpecValue(t, prop, value)
-    if state.is(value) then
-        value = state.read(value, t)
-    elseif type(value) == "function" and not prop.rawFunction then
-        value = state.withWatcher(t, value, t)
+local function isDynamic(prop, value)
+    local kind = type(value)
+    if kind == "function" then return not prop.rawFunction end
+    return kind == "table" and state.is(value)
+end
+local geometryKinds = {
+    position = "a number or a dynamic value",
+    size = "a number, basalt.auto(), basalt.fill(), basalt.percent() or a dynamic value",
+    limit = "a number, false or a dynamic value",
+}
+local function describeValue(value)
+    if type(value) == "string" then return ("%q"):format(value) end
+    if layout.is(value) then return "a layout value" end
+    if type(value) == "table" then return "a table" end
+    return tostring(value)
+end
+local function wholeCells(value)
+    local cells = floor(value + 0.5)
+    if cells ~= cells or cells == math.huge or cells == -math.huge then return nil end
+    return cells
+end
+local function assignedCells(t, k, prop, value)
+    local kind = type(value)
+    if isDynamic(prop, value) then return value end
+    local geometry = prop.geometry
+    if geometry == "size" and layout.is(value) then return value end
+    if geometry == "limit" and value == false then return value end
+    local number = (kind == "number" and value) or (kind == "string" and tonumber(value))
+    local cells = number and wholeCells(number)
+    if cells then return cells end
+    error("Basalt: " .. state.describe(t, k) .. " must be " .. geometryKinds[geometry]
+        .. ", got " .. describeValue(value), 3)
+end
+local function resolvedCells(t, k, geometry, value)
+    if type(value) == "number" then
+        if value % 1 == 0 then return value end
+        local cells = wholeCells(value)
+        if cells then return cells end
+    elseif geometry == "size" and layout.is(value) then
+        return value
+    elseif geometry == "limit" and not value then
+        return value
     end
-    syncMirroredState(t, prop, value)
+    error("Basalt: the dynamic value of " .. state.describe(t, k) .. " returned "
+        .. describeValue(value) .. ", expected a number", 0)
+end
+local function trackingRecord(t, k, create)
+    local tracked = rawget(t, "_tracked")
+    if not tracked then
+        if not create then return nil end
+        tracked = {}
+        rawset(t, "_tracked", tracked)
+    end
+    local record = tracked[k]
+    if not record and create then
+        record = {}
+        tracked[k] = record
+        tracked[#tracked + 1] = k
+    end
+    return record
+end
+local function stopTracking(t, k)
+    local tracked = rawget(t, "_tracked")
+    if not tracked or not tracked[k] then return end
+    tracked[k] = nil
+    for i = #tracked, 1, -1 do
+        if tracked[i] == k then table.remove(tracked, i) end
+    end
+end
+local function notifyResolved(t, k, prop, value)
+    local record = trackingRecord(t, k)
+    if not record then return value end
+    if record.last ~= value or (record.touched and type(value) == "table") then
+        local last, shaped, touched = record.last, record.shaped, record.touched
+        local old = shaped
+        if old == nil then old = last end
+        record.last, record.shaped, record.touched = value, nil, nil
+        local p = rawget(t, "_p")
+        local source = rawget(p, k)
+        local ok, err = pcall(prop.onChange, t, value, old)
+        if not ok then
+            record.last, record.shaped, record.touched = last, shaped, touched
+            error(err, 0)
+        end
+        local stored = rawget(p, k)
+        if stored ~= source then
+            p[k] = source
+            if not trackingRecord(t, k) then
+                local tracked = rawget(t, "_tracked")
+                tracked[k] = record
+                tracked[#tracked + 1] = k
+            end
+            record.shaped = stored
+        end
+    else
+        record.touched = nil
+    end
+    local shaped = record.shaped
+    if shaped ~= nil then return shaped end
     return value
+end
+local function resolveSpecValue(t, k, prop, value, authored)
+    local dynamic = false
+    if type(value) == "function" then
+        if not prop.rawFunction then
+            value, dynamic = state.resolve(t, k, value, t), true
+        end
+    elseif state.is(value) then
+        if state.isWritable(value) then
+            value = state.read(value, t)
+        else
+            value = state.resolve(t, k, state.read, value, t)
+        end
+        dynamic = true
+    end
+    if dynamic then
+        local geometry = prop.geometry
+        if geometry then value = resolvedCells(t, k, geometry, value) end
+        if authored and prop.onChange then value = notifyResolved(t, k, prop, value) end
+    end
+    if prop.state then syncMirroredState(t, prop, value) end
+    return value
+end
+state.onTouch = function(t)
+    local tracked = rawget(t, "_tracked")
+    if not tracked then return end
+    for i = 1, #tracked do
+        local record = tracked[tracked[i]]
+        if record then record.touched = true end
+    end
+end
+function class.settle(t)
+    local tracked = rawget(t, "_tracked")
+    if not tracked then return end
+    for i = #tracked, 1, -1 do
+        local k = tracked[i]
+        if k then local _ = t[k] end
+    end
 end
 local function capitalize(s)
     return s:sub(1, 1):upper() .. s:sub(2)
@@ -1131,18 +1273,30 @@ function class.create(name, parent)
     c.__getPropertySpec = function(t, k)
         local prop = c.__props[k]
         if not prop then return false end
-        local resolver = c.__stateResolver
-        if prop.styleable and resolver then
-            local found, stateValue = resolver(t, k, c)
-            if found then
-                return true, resolveSpecValue(t, prop, stateValue), prop
+        if prop.styleable then
+            local resolver = c.__stateResolver
+            if resolver then
+                local active = rawget(t, "_activeStates")
+                if not active or active[1] then
+                    local found, stateValue = resolver(t, k, c)
+                    if found then
+                        local value = resolveSpecValue(t, k, prop, stateValue, false)
+                        if prop.geometry and type(value) == "number" and value % 1 ~= 0 then
+                            value = floor(value + 0.5)
+                        end
+                        return true, value, prop
+                    end
+                end
             end
         end
         local value = rawget(t, "_p")[k]
-        if value ~= nil then
-            return true, resolveSpecValue(t, prop, value), prop
+        if value == nil then return false end
+        local kind = type(value)
+        if kind ~= "table" and kind ~= "function" then
+            if prop.state then syncMirroredState(t, prop, value) end
+            return true, value, prop
         end
-        return false
+        return true, resolveSpecValue(t, k, prop, value, true), prop
     end
     c.__meta = {
         __index = function(t, k)
@@ -1150,7 +1304,7 @@ function class.create(name, parent)
             if box and box[k] ~= nil then return box[k] end
             local found, value = c.__getPropertySpec(t, k)
             if found then
-                if layout.is(value) then
+                if type(value) == "table" and layout.is(value) then
                     return layout.resolveToken(value, t, k)
                 end
                 return value
@@ -1159,40 +1313,45 @@ function class.create(name, parent)
         end,
         __newindex = function(t, k, v)
             local prop = c.__props[k]
-            if prop then
-                if type(v) == "string" and not prop.rawString
-                    and v:sub(1, 1) == "{" and v:sub(-1) == "}" then
-                    v = reactive.compile(v, t)
-                end
-                local p = rawget(t, "_p")
-                local old = p[k]
-                if old ~= v then
-                    p[k] = v
-                    if (type(v) == "function" and not prop.rawFunction)
-                        or state.is(v) then
-                        if prop.visual then
-                            if t.invalidateLayout then t:invalidateLayout(k) end
-                            if t.markRenderDirty then
-                                t:markRenderDirty()
-                            else
-                                t:markDirty()
-                            end
-                        end
-                    else
-                        if prop.onChange then prop.onChange(t, v, old) end
-                        syncMirroredState(t, prop, v)
-                        if prop.visual then
-                            if t.invalidateLayout then t:invalidateLayout(k) end
-                            if t.markRenderDirty then
-                                t:markRenderDirty()
-                            else
-                                t:markDirty()
-                            end
-                        end
-                    end
-                end
-            else
+            if not prop then
                 rawset(t, k, v)
+                return
+            end
+            if type(v) == "string" and not prop.rawString
+                and v:sub(1, 1) == "{" and v:sub(-1) == "}" then
+                v = reactive.compile(v, t)
+            end
+            if prop.geometry and v ~= nil then v = assignedCells(t, k, prop, v) end
+            local p = rawget(t, "_p")
+            local old = p[k]
+            if old == v then return end
+            p[k] = v
+            if v == nil then v = p[k] end
+            local dynamic = isDynamic(prop, v)
+            if prop.onChange then
+                if dynamic then
+                    local record = trackingRecord(t, k, true)
+                    if not isDynamic(prop, old) then
+                        record.last, record.shaped, record.touched = old, nil, nil
+                    end
+                else
+                    local record = trackingRecord(t, k)
+                    if record then
+                        old = record.shaped
+                        if old == nil then old = record.last end
+                        stopTracking(t, k)
+                    end
+                    if old ~= v then prop.onChange(t, v, old) end
+                end
+            end
+            if not dynamic then syncMirroredState(t, prop, v) end
+            if prop.visual then
+                if t.invalidateLayout then t:invalidateLayout(k) end
+                if t.markRenderDirty then
+                    t:markRenderDirty()
+                else
+                    t:markDirty()
+                end
             end
         end,
         __tostring = function(t)
@@ -1213,6 +1372,13 @@ function class.create(name, parent)
 end
 function class.property(c, propName, default, opts)
     opts = opts or {}
+    local geometry = opts.geometry
+    if geometry == nil then
+        local inherited = c.__props[propName]
+        geometry = inherited and inherited.geometry
+    elseif not geometryKinds[geometry] then
+        error("Basalt class: unknown geometry kind '" .. tostring(geometry) .. "'", 2)
+    end
     c.__props[propName] = {
         visual = opts.visual ~= false,
         onChange = opts.onChange,
@@ -1221,6 +1387,7 @@ function class.property(c, propName, default, opts)
         state = opts.state,
         stateWhen = opts.stateWhen,
         styleable = opts.styleable ~= false,
+        geometry = geometry or nil,
     }
     c.__defaults[propName] = default
     local cap = capitalize(propName)
@@ -1913,6 +2080,33 @@ local function intersectsViewport(child, scrollX, scrollY, width, height)
     return x <= scrollX + width and y <= scrollY + height
         and x + w - 1 > scrollX and y + h - 1 > scrollY
 end
+local function scanChildren(self, scrollX, scrollY)
+    local right, bottom = scrollX + self.width, scrollY + self.height
+    local children = self:_sorted()
+    local visible, count = {}, 0
+    local contentWidth, contentHeight = 0, 0
+    for i = 1, #children do
+        local child = children[i]
+        if child.visible then
+            local box = rawget(child, "_layoutBox")
+            local x, y, w, h
+            if box then
+                x, y, w, h = box.x, box.y, box.width, box.height
+            else
+                x, y, w, h = child.x, child.y, child.width, child.height
+            end
+            local lastX, lastY = x + w - 1, y + h - 1
+            if lastX > contentWidth then contentWidth = lastX end
+            if lastY > contentHeight then contentHeight = lastY end
+            if w > 0 and h > 0 and x <= right and y <= bottom
+                and lastX > scrollX and lastY > scrollY then
+                count = count + 1
+                visible[count] = child
+            end
+        end
+    end
+    return contentWidth, contentHeight, visible
+end
 function Container:_visibleSorted()
     local cached = rawget(self, "_visibleChildren")
     if not rawget(self, "_viewportDirty") and cached then return cached end
@@ -1937,10 +2131,7 @@ function Container:render(buf)
         for i = 1, #children do
             local c = children[i]
             state.clearWatcher(c)
-            local z = c:raw("z")
-            if state.is(z) or type(z) == "function" then
-                self._sortDirty = true
-            end
+            if rawget(c, "_tracked") then class.settle(c) end
         end
         self:fire("layout", self.width, self.height)
         if self.layoutChildren then
@@ -1948,9 +2139,17 @@ function Container:render(buf)
         else
             layout.resolveFreeChildren(self)
         end
-        scroll.update(self)
+        local scanX, scanY = self:getScroll()
+        local contentWidth, contentHeight, visible = scanChildren(self, scanX, scanY)
+        scroll.update(self, contentWidth, contentHeight)
         rawset(self, "_layoutDirty", false)
-        rawset(self, "_viewportDirty", true)
+        local newX, newY = self:getScroll()
+        if newX == scanX and newY == scanY and not self._sortDirty then
+            rawset(self, "_visibleChildren", visible)
+            rawset(self, "_viewportDirty", false)
+        else
+            rawset(self, "_viewportDirty", true)
+        end
     end
     local scrollX, scrollY = self:getScroll()
     local ch = self:_visibleSorted()
@@ -2016,20 +2215,20 @@ local class = require("core/class")
 local state = require("core/state")
 local layout = require("core/layout")
 local Element = class.create("Element")
-class.property(Element, "x", 1)
-class.property(Element, "y", 1)
+class.property(Element, "x", 1, { geometry = "position" })
+class.property(Element, "y", 1, { geometry = "position" })
 class.property(Element, "z", 0, {
     onChange = function(self)
         local p = rawget(self, "parent")
         if p then p._sortDirty = true end
     end,
 })
-class.property(Element, "width", 1)
-class.property(Element, "height", 1)
-class.property(Element, "minWidth", false)
-class.property(Element, "maxWidth", false)
-class.property(Element, "minHeight", false)
-class.property(Element, "maxHeight", false)
+class.property(Element, "width", 1, { geometry = "size" })
+class.property(Element, "height", 1, { geometry = "size" })
+class.property(Element, "minWidth", false, { geometry = "limit" })
+class.property(Element, "maxWidth", false, { geometry = "limit" })
+class.property(Element, "minHeight", false, { geometry = "limit" })
+class.property(Element, "maxHeight", false, { geometry = "limit" })
 class.property(Element, "position", "flow")
 class.property(Element, "alignSelf", false)
 class.property(Element, "shrink", false)
@@ -2251,12 +2450,54 @@ function Element:setStatePriority(stateName, priority)
     self:markLayoutDirty()
     return self
 end
+local function editDistance(a, b)
+    local previous = {}
+    for j = 0, #b do previous[j] = j end
+    for i = 1, #a do
+        local current = { [0] = i }
+        for j = 1, #b do
+            local cost = a:byte(i) == b:byte(j) and 0 or 1
+            current[j] = math.min(previous[j] + 1, current[j - 1] + 1,
+                previous[j - 1] + cost)
+        end
+        previous = current
+    end
+    return previous[#b]
+end
+local function unknownProperty(self, key)
+    local message = "Basalt: " .. tostring(self) .. " has no property '"
+        .. tostring(key) .. "'"
+    if type(key) ~= "string" then return message end
+    local wanted = key:lower()
+    local best, bestDistance = nil, math.max(2, math.floor(#key / 3)) + 1
+    local function consider(name)
+        local d = editDistance(wanted, name:lower())
+        if d < bestDistance then best, bestDistance = name, d end
+    end
+    local c = rawget(self, "_class")
+    while c do
+        for name in pairs(rawget(c, "__props")) do consider(name) end
+        for name, value in pairs(c) do
+            if type(value) == "function" and type(name) == "string"
+                and name:find("^on%u") then
+                consider(name)
+            end
+        end
+        c = rawget(c, "__parent")
+    end
+    if best then message = message .. " (did you mean '" .. best .. "'?)" end
+    return message
+end
 function Element:apply(props)
+    local known = rawget(self, "_class").__props
     for k, v in pairs(props) do
-        if type(v) == "function" and k:find("^on%u") and self[k] then
+        if known[k] then
+            self[k] = v
+        elseif type(v) == "function" and type(k) == "string"
+            and k:find("^on%u") and self[k] then
             self[k](self, v)
         else
-            self[k] = v
+            error(unknownProperty(self, k), 2)
         end
     end
     return self
@@ -2350,7 +2591,7 @@ function Element:unbind(propName, keepCurrent)
     if binding.handler then self:off(binding.event, binding.handler) end
     bindings[propName] = nil
     if keepCurrent == false then
-        rawget(self, "_p")[propName] = nil
+        self[propName] = nil
         self:markDirty()
     else
         self[propName] = current
@@ -2821,6 +3062,8 @@ local NATIVE_HEX = {
     0x999999, 0x4C99B2, 0xB266E5, 0x3366CC,
     0x7F664C, 0x57A64E, 0xCC4C4C, 0x111111,
 }
+local TRANSPARENT_INDEX = 255
+local MAX_INDEX = TRANSPARENT_INDEX - 1
 local reg = {}
 local regCount = 16
 local charOf = {}
@@ -2833,7 +3076,9 @@ for i = 0, 15 do
     charOf[2 ^ i] = char(i)
     dedupe[NATIVE_HEX[i]] = 2 ^ i
 end
+reg[TRANSPARENT_INDEX] = { hexToRGB(NATIVE_HEX[15]) }
 palette.charOf = charOf
+palette.transparentByte = char(TRANSPARENT_INDEX)
 function palette.getRGB(value)
     local index
     if type(value) == "string" then
@@ -2885,9 +3130,9 @@ function palette.rgb(r, g, b)
     local key = floor(rr * 255 + 0.5) * 65536 + floor(gg * 255 + 0.5) * 256 + floor(bb * 255 + 0.5)
     local known = dedupe[key]
     if known then return known end
-    if regCount > 255 then
+    if regCount > MAX_INDEX then
         local best, bestDistance = 0, math.huge
-        for index = 0, 255 do
+        for index = 0, MAX_INDEX do
             local rgb = reg[index]
             local distance = (rr - rgb[1]) ^ 2 + (gg - rgb[2]) ^ 2 + (bb - rgb[3]) ^ 2
             if distance < bestDistance then best, bestDistance = index, distance end
@@ -3075,6 +3320,7 @@ local helpers = {
 }
 function reactive.compile(str, element)
     local expr = str:sub(2, -2)
+    local named = setmetatable({}, { __mode = "v" })
     local env = setmetatable({}, {
         __index = function(_, key)
             if key == "self" then return element end
@@ -3082,8 +3328,11 @@ function reactive.compile(str, element)
             local h = helpers[key]
             if h ~= nil then return h end
             local root = element:getRoot()
-            if root.find then return root:find(key) end
-            return nil
+            local hit = named[key]
+            if hit and hit.name == key and hit:getRoot() == root then return hit end
+            hit = root.find and root:find(key) or nil
+            named[key] = hit
+            return hit
         end,
     })
     local fn, err = load("return " .. expr, "reactive" .. str, "t", env)
@@ -3099,9 +3348,11 @@ sources["core/render"] = [=[
 
 local require = ...
 local palette = require("core/palette")
-local rep, sub = string.rep, string.sub
+local rep, sub, find = string.rep, string.sub, string.find
 local floor = math.floor
 local charOf = palette.charOf
+local TRANSPARENT = palette.transparentByte
+local TRANSPARENT_INDEX = TRANSPARENT:byte()
 local mosaicChars = {}
 local mosaicCache = {}
 for mask = 0, 31 do mosaicChars[mask] = string.char(128 + mask) end
@@ -3381,7 +3632,36 @@ function Render:setCursor(x, y, blink, color)
 end
 local function scanLine(line, used)
     for i = 1, #line do
-        used[line:byte(i)] = true
+        local index = line:byte(i)
+        if index ~= TRANSPARENT_INDEX then used[index] = true end
+    end
+end
+local function blitMixedLine(t, y, text, fg, bg, map)
+    local width = #text
+    t.setCursorPos(1, y)
+    local i = 1
+    while i <= width do
+        local transparent = sub(bg, i, i) == TRANSPARENT
+        local j = i + 1
+        while j <= width and (sub(bg, j, j) == TRANSPARENT) == transparent do
+            j = j + 1
+        end
+        if transparent then
+            local k = i
+            while k < j do
+                local color = sub(fg, k, k)
+                local m = k + 1
+                while m < j and sub(fg, m, m) == color do m = m + 1 end
+                t.setTextColor(2 ^ tonumber(map[color], 16))
+                t.write(sub(text, k, m - 1))
+                k = m
+            end
+        else
+            t.blit(sub(text, i, j - 1),
+                (sub(fg, i, j - 1):gsub(".", map)),
+                (sub(bg, i, j - 1):gsub(".", map)))
+        end
+        i = j
     end
 end
 function Render:flush()
@@ -3402,8 +3682,12 @@ function Render:flush()
     for y = 1, self.height do
         local tx, f, b = self.text[y], self.fg[y], self.bg[y]
         if force or tx ~= prevT[y] or f ~= prevF[y] or b ~= prevB[y] then
-            t.setCursorPos(1, y)
-            t.blit(tx, (f:gsub(".", map)), (b:gsub(".", map)))
+            if find(b, TRANSPARENT, 1, true) then
+                blitMixedLine(t, y, tx, f, b, map)
+            else
+                t.setCursorPos(1, y)
+                t.blit(tx, (f:gsub(".", map)), (b:gsub(".", map)))
+            end
             prevT[y], prevF[y], prevB[y] = tx, f, b
         end
     end
@@ -3463,14 +3747,16 @@ function scroll.setup(self)
         rawset(s, "_scrollDrag", nil)
     end)
 end
-function scroll.update(self)
-    local children = self:getChildren()
-    local contentWidth, contentHeight = 0, 0
-    for i = 1, #children do
-        local child = children[i]
-        if child.visible then
-            contentWidth = math.max(contentWidth, child.x + child.width - 1)
-            contentHeight = math.max(contentHeight, child.y + child.height - 1)
+function scroll.update(self, contentWidth, contentHeight)
+    if not contentWidth or not contentHeight then
+        local children = self:getChildren()
+        contentWidth, contentHeight = 0, 0
+        for i = 1, #children do
+            local child = children[i]
+            if child.visible then
+                contentWidth = math.max(contentWidth, child.x + child.width - 1)
+                contentHeight = math.max(contentHeight, child.y + child.height - 1)
+            end
         end
     end
     rawset(self, "_contentWidth", contentWidth)
@@ -3618,8 +3904,8 @@ return scroll
 sources["core/state"] = [=[
 
 local state = {}
-local unpack = table.unpack or unpack
 local currentWatcher = nil
+state.onTouch = nil
 local Signal = {}
 Signal.__index = Signal
 Signal.__basaltStateValue = true
@@ -3646,13 +3932,61 @@ function state.clearWatcher(watcher)
         dependencies[signal] = nil
     end
 end
+local function finishWatch(previous, ok, ...)
+    currentWatcher = previous
+    if not ok then error((...), 0) end
+    return ...
+end
 function state.withWatcher(watcher, fn, ...)
     local previous = currentWatcher
     currentWatcher = watcher or previous
-    local result = table.pack(pcall(fn, ...))
+    return finishWatch(previous, pcall(fn, ...))
+end
+function state.describe(el, propName)
+    local props = rawget(el, "_p")
+    local name = props and rawget(props, "name")
+    if type(name) == "string" and name ~= "" then
+        return ("%s %q.%s"):format(tostring(el), name, propName)
+    end
+    return tostring(el) .. "." .. propName
+end
+local TRAIL_START = 8
+local depth = 0
+local trailElements, trailProps = {}, {}
+local function cycleMessage(el, propName, first)
+    local subject = state.describe(el, propName)
+    if first == depth then
+        return "Basalt: " .. subject .. " depends on itself: its dynamic value"
+            .. " reads a property that is derived from " .. propName .. " again"
+    end
+    local chain = {}
+    for level = first, depth do
+        chain[#chain + 1] = state.describe(trailElements[level], trailProps[level])
+    end
+    chain[#chain + 1] = subject
+    return "Basalt: " .. subject .. " depends on itself ("
+        .. table.concat(chain, " -> ") .. ")"
+end
+local function finishResolve(previous, ok, ...)
     currentWatcher = previous
-    if not result[1] then error(result[2], 0) end
-    return unpack(result, 2, result.n)
+    if depth > TRAIL_START then trailElements[depth] = nil end
+    depth = depth - 1
+    if not ok then error((...), 0) end
+    return ...
+end
+function state.resolve(el, propName, fn, a, b)
+    if depth >= TRAIL_START then
+        for level = TRAIL_START + 1, depth do
+            if trailElements[level] == el and trailProps[level] == propName then
+                error(cycleMessage(el, propName, level), 0)
+            end
+        end
+        trailElements[depth + 1], trailProps[depth + 1] = el, propName
+    end
+    depth = depth + 1
+    local previous = currentWatcher
+    currentWatcher = el
+    return finishResolve(previous, pcall(fn, a, b))
 end
 function state.is(value)
     local mt = type(value) == "table" and getmetatable(value)
@@ -3691,7 +4025,9 @@ function Signal:update(fn)
     return self:set(fn(self._value))
 end
 function Signal:touch()
+    local onTouch = state.onTouch
     for watcher in pairs(self._watchers) do
+        if onTouch then onTouch(watcher) end
         if watcher.markLayoutDirty then
             watcher:markLayoutDirty()
         else
@@ -8416,7 +8752,7 @@ local function build(parent, nodes, scope)
                 end
                 el[k](el, fn)
             else
-                el[k] = convert(v)
+                el:apply({ [k] = convert(v) })
             end
         end
         if node.text and el.text ~= nil and node.attrs.text == nil then
